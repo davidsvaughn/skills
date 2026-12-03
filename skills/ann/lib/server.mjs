@@ -1,8 +1,9 @@
-// One markdown file served for annotation in the browser. Every edit lands in the file as CriticMarkup; the
-// file on disk is the only store. Node's http module, no framework.
+// One markdown file, or one folder of images, served for annotation in the browser. A markdown file's edits land
+// in it as CriticMarkup; a folder's land in its annotations.md (lib/images.mjs). Either way the file on disk is the
+// only store. Node's http module, no framework.
 //
 // Security model: bind 127.0.0.1 only, a random token in every URL, the Host header checked (DNS rebinding),
-// JSON bodies only. Files under the document's directory tree are served for relative links and images.
+// JSON bodies only. Files under the document's directory tree (a folder: the folder) are served for links and images.
 
 import http from 'node:http'
 import fs from 'node:fs'
@@ -14,6 +15,7 @@ import {fileURLToPath} from 'node:url'
 import {analyze, render, threadInfo} from './render.mjs'
 import {addComment, addGeneral, reply, editComment, deleteComment, resolve, EditError, cleanAuthor} from './edit.mjs'
 import {availability, loadKey, startDictation, DEFAULT_MODEL} from './dictation.mjs'
+import {STORE, listImages, listingStamp, parse as parseImages, applyImageEdit, syncCrops, localIso, utcIso, isImageName} from './images.mjs'
 
 const WEB = fileURLToPath(new URL('../web/', import.meta.url))
 const MERMAID = fileURLToPath(new URL('../node_modules/mermaid/dist/mermaid.min.js', import.meta.url))
@@ -86,11 +88,16 @@ function gitRoot(dir) {
 
 // ---------------------------------------------------------------------------------------------------------
 
+const ASSETS = new Set(['app.js', 'app.css', 'dictation.js', 'images.js', 'images.css'])
+
 export async function serve(opts) {
-  const file = fs.realpathSync(opts.file)
-  if (!fs.statSync(file).isFile()) throw new Error(`${file} is not a file`)
-  const dir = path.dirname(file)
-  const root = fs.realpathSync(gitRoot(dir) || dir)
+  // `target` is what was opened (a markdown file or a folder of images); `file` is the store that edits change.
+  const target = fs.realpathSync(opts.file)
+  const isDir = fs.statSync(target).isDirectory()
+  const file = isDir ? path.join(target, STORE) : target
+  if (!isDir && !fs.statSync(file).isFile()) throw new Error(`${file} is not a file`)
+  const dir = isDir ? target : path.dirname(file)
+  const root = isDir ? target : fs.realpathSync(gitRoot(dir) || dir)
   const idleMinutes = opts.idleMinutes ?? 30
   const idleMs = idleMinutes > 0 ? idleMinutes * 60_000 : 0
   const token = crypto.randomBytes(16).toString('hex')
@@ -98,15 +105,90 @@ export async function serve(opts) {
   const author = detectAuthor()
   const log = (line) => process.stdout.write(`${new Date().toISOString()} ${line}\n`)
 
-  let source = fs.readFileSync(file, 'utf8')
+  // A folder's store need not exist yet: no annotations.md is no comments.
+  const readStore = () => {
+    try {
+      return fs.readFileSync(file, 'utf8')
+    } catch (e) {
+      if (isDir && e.code === 'ENOENT') return ''
+      throw e
+    }
+  }
+  let source = readStore()
   let version = hashOf(source)
   let rendered = null
+  // Folder mode: the images and their labels change the page without changing the store.
+  let images = isDir ? listImages(dir) : null
+  let stamp = isDir ? listingStamp(dir, images) : ''
+  const rev = () => (isDir ? `${version}.${hashOf(stamp)}` : version)
+  const cropMemo = new Map()
+  let cropTimer = null
+  const scheduleCrops = () => {
+    if (!isDir) return
+    clearTimeout(cropTimer)
+    cropTimer = setTimeout(async () => {
+      const model = parseImages(source)
+      if (model.problems.length) return
+      const t0 = performance.now()
+      const n = await syncCrops(dir, model, images, cropMemo, log)
+      if (n) log(`crops: ${n} written (${Math.round(performance.now() - t0)} ms)`)
+    }, 100)
+  }
+  function refreshListing() {
+    if (!isDir) return false
+    let next
+    try {
+      next = listImages(dir)
+    } catch (e) {
+      log(`listing failed: ${e.message}`)
+      return false
+    }
+    const s2 = listingStamp(dir, next)
+    if (s2 === stamp) return false
+    images = next
+    stamp = s2
+    return true
+  }
   const undo = []
   const clients = new Map() // SSE response -> client id
   let port = 0
   let dictation = null // {client, session}: one microphone, so one dictation per server
 
+  function imagesDoc() {
+    const t0 = performance.now()
+    const model = parseImages(source)
+    const shown = new Set(images.map((i) => i.file))
+    return {
+      mode: 'images',
+      file: target,
+      store: file,
+      name: path.basename(target),
+      version,
+      rev: rev(),
+      author,
+      images: images.map((i) => ({
+        file: i.file,
+        url: `files/${encodeURIComponent(i.file)}?v=${Math.round(i.mtimeMs)}`,
+        width: i.width,
+        height: i.height,
+        local: localIso(i.captured),
+        utc: utcIso(i.captured),
+        source: i.source,
+        label: i.label,
+        comments: model.images.get(i.file) || [],
+      })),
+      folder: model.folder,
+      missing: [...model.images].filter(([f, list]) => !shown.has(f) && list.length).map(([f, comments]) => ({file: f, comments})),
+      problems: model.problems,
+      renderMs: Math.round(performance.now() - t0),
+    }
+  }
+
   function doc() {
+    if (isDir) {
+      if (!rendered || rendered.rev !== rev()) rendered = imagesDoc()
+      return rendered
+    }
     if (!rendered || rendered.version !== version) {
       const t0 = performance.now()
       const an = analyze(source)
@@ -130,7 +212,8 @@ export async function serve(opts) {
     fs.writeFileSync(tmp, next, 'utf8')
     fs.chmodSync(tmp, mode)
     fs.renameSync(tmp, file)
-    broadcast('doc', {version, why})
+    broadcast('doc', {version, rev: rev(), why})
+    scheduleCrops()
   }
 
   function broadcast(event, data) {
@@ -150,28 +233,43 @@ export async function serve(opts) {
     pendingCheck = setTimeout(checkOutside, 150)
   }
   function checkOutside() {
+    const listed = refreshListing()
     let next
     try {
-      next = fs.readFileSync(file, 'utf8')
+      next = readStore()
     } catch (e) {
       log(`read failed (${e.code || e.message}); will retry on the next change`)
       return
     }
     const h = hashOf(next)
-    if (h === version) return
-    source = next
-    version = h
-    log(`outside change: version ${h}, ${next.length} chars`)
-    broadcast('doc', {version, why: 'outside'})
+    if (h === version && !listed) return
+    if (listed) log(`folder change: ${images.length} images`)
+    if (h !== version) {
+      source = next
+      version = h
+      log(`outside change: version ${h}, ${next.length} chars`)
+    }
+    broadcast('doc', {version, rev: rev(), why: 'outside'})
+    scheduleCrops()
   }
   try {
     fs.watch(dir, {persistent: false}, (_ev, name) => {
-      if (!name || name === path.basename(file)) schedule()
+      if (!name || name === path.basename(file) || (isDir && (isImageName(name) || name === '.ann'))) schedule()
     })
   } catch (e) {
     log(`fs.watch unavailable (${e.message}); polling only`)
   }
   fs.watchFile(file, {persistent: false, interval: 1500}, schedule)
+  // labels.json sits in .ann/, which the folder's watch does not see into; a cheap poll covers it and any missed event.
+  if (isDir) {
+    setInterval(() => {
+      if (!refreshListing()) return
+      log(`folder change: ${images.length} images`)
+      broadcast('doc', {version, rev: rev(), why: 'folder'})
+      scheduleCrops()
+    }, 2000).unref()
+  }
+  scheduleCrops()
 
   // Lifecycle: exit after `idleMinutes` with no browser tab connected.
   let idleTimer = null
@@ -182,8 +280,8 @@ export async function serve(opts) {
   function exit(reason) {
     log(`exit: ${reason}`)
     try {
-      const entry = readRegistry(file)
-      if (entry && entry.pid === process.pid) fs.unlinkSync(registryPath(file))
+      const entry = readRegistry(target)
+      if (entry && entry.pid === process.pid) fs.unlinkSync(registryPath(target))
     } catch {}
     dictation?.session.stop(true, 'server exit')
     for (const c of clients.keys()) c.end()
@@ -244,7 +342,7 @@ export async function serve(opts) {
       'X-Accel-Buffering': 'no',
     })
     const client = crypto.randomBytes(8).toString('hex')
-    res.write(`event: hello\ndata: ${JSON.stringify({version, pid: process.pid, client, dictation: availability()})}\n\n`)
+    res.write(`event: hello\ndata: ${JSON.stringify({version, rev: rev(), pid: process.pid, client, dictation: availability()})}\n\n`)
     clients.set(res, client)
     clearTimeout(idleTimer)
     log(`tab connected (${clients.size} open)`)
@@ -260,7 +358,13 @@ export async function serve(opts) {
 
   const int = (v) => (Number.isInteger(v) ? v : null)
   const str = (v) => (typeof v === 'string' ? v : null)
-  const MUTATIONS = {
+  // Folder mode: each edit runs on the store text and the image list as they are now.
+  const imageEdit = (name) => (b) => {
+    refreshListing()
+    return applyImageEdit(name, source, b, {images, dirName: path.basename(target), author, now: new Date()})
+  }
+  const IMAGE_MUTATIONS = Object.fromEntries(['comment', 'reply', 'edit', 'delete', 'resolve', 'addmark', 'mark', 'deletemark'].map((n) => [n, imageEdit(n)]))
+  const MUTATIONS = isDir ? IMAGE_MUTATIONS : {
     comment: (b) => {
       if (int(b.start) === null || int(b.end) === null) throw new EditError('Select some text first.')
       return addComment(source, {start: b.start, end: b.end, text: str(b.text), author})
@@ -368,11 +472,11 @@ export async function serve(opts) {
       if (!u.pathname.startsWith(prefix)) return send(res, 404, 'not found')
       const rel = u.pathname.slice(prefix.length)
       if (req.method === 'GET' || req.method === 'HEAD') {
-        if (rel === '') return serveStatic(res, path.join(WEB, 'index.html'), 'index.html')
-        if (rel === 'app.js' || rel === 'app.css') return serveStatic(res, path.join(WEB, rel), rel)
+        if (rel === '') return serveStatic(res, path.join(WEB, isDir ? 'images.html' : 'index.html'), 'index.html')
+        if (ASSETS.has(rel)) return serveStatic(res, path.join(WEB, rel), rel)
         if (rel === 'mermaid.min.js') return serveStatic(res, MERMAID, rel, 'max-age=86400')
         if (rel === 'api/doc') return json(res, 200, doc())
-        if (rel === 'api/ping') return json(res, 200, {ok: true, file, version, tabs: clients.size, pid: process.pid})
+        if (rel === 'api/ping') return json(res, 200, {ok: true, file: target, version, tabs: clients.size, pid: process.pid})
         if (rel === 'api/events') return events(req, res)
         if (rel.startsWith('files/')) {
           let p
@@ -396,8 +500,8 @@ export async function serve(opts) {
       if (req.method === 'POST') {
         if (!/^application\/json/.test(req.headers['content-type'] || '')) return send(res, 415, 'JSON only')
         if (rel === 'api/dictate') return await dictate(req, res)
-        const m = /^api\/(comment|general|reply|edit|delete|resolve|undo)$/.exec(rel)
-        if (!m) return send(res, 404, 'not found')
+        const m = /^api\/(\w+)$/.exec(rel)
+        if (!m || (m[1] !== 'undo' && !Object.hasOwn(MUTATIONS, m[1]))) return send(res, 404, 'not found')
         return await mutate(m[1], req, res)
       }
       return send(res, 405, 'method not allowed')
@@ -412,9 +516,9 @@ export async function serve(opts) {
   port = server.address().port
   const url = `http://127.0.0.1:${port}${prefix}`
   fs.mkdirSync(stateDir(), {recursive: true})
-  const entry = {pid: process.pid, port, token, file, log: opts.logFile || null, started: new Date().toISOString()}
-  fs.writeFileSync(registryPath(file), JSON.stringify(entry, null, 1) + '\n')
-  log(`serving ${file} at ${url} (pid ${process.pid}, author ${author}, root ${root}, idle ${idleMinutes} min)`)
+  const entry = {pid: process.pid, port, token, file: target, log: opts.logFile || null, started: new Date().toISOString()}
+  fs.writeFileSync(registryPath(target), JSON.stringify(entry, null, 1) + '\n')
+  log(`serving ${target}${isDir ? ` (${images.length} images, store ${STORE})` : ''} at ${url} (pid ${process.pid}, author ${author}, root ${root}, idle ${idleMinutes} min)`)
   armIdle('no tab ever connected')
-  return {url, port, token, file, close: () => exit('closed')}
+  return {url, port, token, file: target, close: () => exit('closed')}
 }

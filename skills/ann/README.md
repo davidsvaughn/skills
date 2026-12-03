@@ -1,4 +1,4 @@
-# ann: annotate markdown in the browser
+# ann: annotate markdown, or a folder of images, in the browser
 
 `/ann` renders a markdown file in the browser; you select text and type a comment, and the comment lands in
 the `.md` file as CriticMarkup (`{==highlighted text==}{>>you|2026-09-25: comment<<}`), byte-compatible with the
@@ -15,19 +15,23 @@ extras (chat panel, whiteboards, feedback queues).
 
 ```
 SKILL.md               what Claude does on /ann
-references/            criticmarkup.md: how Claude addresses the annotations afterwards
-scripts/ann.mjs        CLI: open <file> [--no-open] [--idle-minutes N] | stop <file> | list | serve <file>
+references/            criticmarkup.md, image-annotations.md: how Claude addresses the annotations afterwards
+scripts/ann.mjs        CLI: open <file|folder> [--no-open] [--idle-minutes N] | stop <file|folder> | list | serve <file|folder>
 lib/criticmarkup.mjs   scan CriticMarkup, group into threads, mask
 lib/render.mjs         parse, analyze, align, render HTML with source offsets, threadInfo()
 lib/edit.mjs           addComment, addGeneral, reply, editComment, deleteComment, resolve, and the safety check
 lib/server.mjs         one file served on 127.0.0.1 with a token in the path; SSE reload; atomic writes; undo
 lib/dictation.mjs      live dictation: parec -> AssemblyAI v3 streaming -> transcript events; the key lookup
-web/                   index.html, app.js, app.css (no build step, no framework)
+lib/images.mjs         folder mode: image list, sizes, capture times, labels; annotations.md parse/write; edits; crops
+web/                   index.html + app.js (markdown), images.html + images.js + images.css (folder), app.css,
+                       dictation.js (the comment box's dictation, used by both pages); no build step, no framework
 test/edit.test.mjs     unit tests: node --test test/*.test.mjs
 test/dictation.test.mjs  dictation session against a fake socket and a fake parec
+test/images.test.mjs   folder mode: store format, edits, shapes, capture times, labels, crops
 dev/corpus-check.mjs   read-only render of every tracked .md in a repo, checks the render invariant
 dev/fuzz.mjs           random selections on real docs, in memory; every accepted edit undone by hand and compared
-package.json           exact-pinned deps (mdast-util-from-markdown, gfm, frontmatter); npm ci after a copy
+package.json           exact-pinned deps (mdast-util-from-markdown, gfm, frontmatter, mermaid; pngjs and jpeg-js
+                       for crops); npm ci after a copy
 ```
 
 State: `${XDG_STATE_HOME:-~/.local/state}/ann/<sha1(realpath)[:12]>.json` per served file (`{pid, port, token,
@@ -79,6 +83,97 @@ It also keeps the key out of the page.
 The audio is streamed and never written to disk.
 Settings, all environment variables of the server: `ASSEMBLYAI_AUDIO_SOURCE` picks a PulseAudio source (`pactl list sources short`), `ANN_DICTATION_MODEL` the speech model (default `universal-3-6-pro`), `ANN_DICTATION_MAX_MINUTES` stops a forgotten dictation (default 15, 0 = never; the text so far is kept).
 AssemblyAI bills streaming by the session hour.
+
+## Folders of images
+
+`ann.mjs open <folder>` (any folder holding `.png`, `.jpg`, `.gif` or `.webp` files) serves every image in the
+folder in capture order, each with its capture time, its pixel size and its label. A screenshot's capture time
+comes from its name (`Screenshot from 2026-12-02 19-26-21.png`, also `Screenshot_2026-12-02_19-26-21.png` and
+`Screenshot_20261202_192621.png`; local time), anything else's from its modification time. Labels come from an
+optional `<folder>/.ann/labels.json`, an object mapping file name to a short string; a missing file or key is no
+label. A dashed divider marks where the label changes from one image to the next, so a change of session in a
+run of screenshots is plain.
+
+In the page:
+
+- Tools in the bar: Select (V), Pin (P), Rect (R), Ellipse (E, Shift for a circle), Free (F). Draw on an image
+  and a comment box opens beside it; draw more marks on the same image before saving and they all belong to
+  that comment. Esc or V returns to Select.
+- Select: click a mark to select it (its card lights up). Drag to move; drag a corner handle to resize (a
+  freehand mark scales with its box); Delete or Backspace deletes it, as does the × on its chip in the card.
+  Where marks overlap, the one on top is picked; click a card to bring its marks to the top.
+- Cards sit beside their image at the height of their first mark, with a leader line to every mark. Hover
+  links card and marks. Each card has Reply, Add mark (draw one more mark for it, on its image), Resolve
+  (removes the thread), and Edit and Delete per entry. Deleting a comment's last mark keeps the comment as a
+  whole-image comment.
+- "Comment on image" in each image's header, "Comment on folder" in the bar.
+- The comment box is the markdown page's, dictation included (hold Space, Alt+S, the microphone button).
+- Undo (Ctrl+Z) as in the markdown page. The page follows the folder: a new screenshot appears in its place in
+  the sequence within 2 s; a file still being written shows once its header is complete; an outside edit of
+  `annotations.md` re-renders the page and keeps an open comment box's text. A reload keeps an unsaved comment,
+  its text and its drawn marks (sessionStorage of that tab) and puts it back.
+
+The store is `<folder>/annotations.md`, written whole on every edit (format and how Claude reads it:
+`references/image-annotations.md`). Everything before the first `## ` heading is kept as written; per image it
+writes the file name, pixel size, capture time in local and UTC ISO, label, and every comment with its marks as
+shape and coordinates in original image pixels. A line inside a section that the parser cannot read stops
+every edit (422 with the line number) and shows a banner, rather than being dropped by the next write. A
+comment on an image that has left the folder is kept, marked missing.
+
+For each mark on a PNG or JPEG the server writes a crop of its region with a margin (15% of the region's longer
+side, 16 to 120 px; a pin gets a 240 px square) to `.ann/<image stem>-<comment>-<mark>.png`, linked from the
+mark's line. Crops are derived: rewritten when a mark moves, removed when it goes, made for every mark on
+start; files of that name pattern no mark names are deleted and nothing else in `.ann/` is touched
+(`labels.json` stays). They need `pngjs` and `jpeg-js`, both pure JavaScript with no dependencies of their own;
+GIF and WebP get no crop.
+
+Server side, a folder is the same server with a different store: `api/doc` returns the image list and the
+parsed comments, `POST api/comment|reply|edit|delete|resolve|addmark|mark|deletemark|undo` edit the store with
+the same version check, atomic write and undo as the markdown page, and the version the page tracks (`rev`) also
+covers the image list and `labels.json` (polled every 2 s, since `.ann/` is outside the folder watch).
+
+### Why plain SVG, not Annotorious
+
+Annotorious v3 (`@annotorious/annotorious` 3.10.0, BSD-3, vanilla JS, W3C model) was the first choice; I read
+its package and the `@annotorious/plugin-tools` 1.6.0 add-on before writing anything. It has rectangles and
+polygons, ellipses and freehand only through the plugin, and no pin; its UMD bundles (about 117 KB each) would
+vendor without a build step. It was not used because its model is one annotation, one target shape, with the
+comment bodies inside the annotation. ann needs one comment with several marks, each with its own leader line,
+and marks that are added to and removed from an existing comment. That would mean either one Annotorious
+annotation per mark, with our own grouping layered on top of its selection and editing, or a fork. Its editing
+layer would also have to stay in step with a store that the server writes and the page re-reads on every
+change. The overlay here (in `web/images.js`) is an SVG with `viewBox` set to the image's own pixel size, so
+every coordinate is an original-image pixel at any zoom with no conversion code. Drawing, moving and resizing
+four shape kinds, with handles at a constant screen size, came to a few hundred lines.
+
+### Verification of folder mode (2026-12-03, a scratch copy of a real folder of 12 screenshots)
+
+- Unit tests: 11 in `test/images.test.mjs` (52 in all), all pass.
+- Headless Chromium, driven through the page with real pointer events, the file compared after each step:
+  - On a 2088 × 1335 screenshot shown at 593 px, then at 722 px after a window resize, a rectangle and an
+    ellipse in one comment land at exact image pixels. The drawn rectangle's screen box matches the file's
+    coordinates times the scale to 0.01 px.
+  - Two comments on overlapping regions: the top one is picked; a click on the other's card brings it to the
+    top. Its mark was moved (+20, +10), resized from a corner and deleted with the Delete key, then undone.
+  - One comment with three marks (two pins and a freehand path): the second deleted from its chip leaves m1 and
+    m3, with two leader lines. Add mark adds an m4 rectangle; drawing it on another image is refused with a
+    message.
+  - Whole-image and folder comments, a reply and an edit.
+  - A reload with a half-typed comment and one drawn mark: both come back, and the save completes it.
+  - Outside edits with a reply box open: an added reply shows and the typed text is kept. When the thread is
+    removed, the box says so and refuses to save. A stray line in the file shows the banner, and the banner
+    goes when the line is fixed.
+  - A new screenshot copied into the folder appears in order, behind a "no label" divider, within 2.5 s. A
+    10-byte partial file did not show until it was complete.
+  - Crops are written beside the file at the expected sizes (520 × 320 for a 400 × 200 rectangle) and removed
+    with their marks.
+- Dictation into an image comment, live through AssemblyAI: espeak was played into a PulseAudio null sink
+  that the server used as its source. With Alt+S, "The button in the top corner is cut off." arrived and was
+  saved. Hold-Space push-to-talk gave the same text, and taps after it still typed spaces.
+- The markdown page after the dictation code moved into `web/dictation.js`: a comment by Ctrl+Shift+M, typed
+  spaces and the microphone button enabled; no page errors.
+- Not done: a real voice through a physical microphone, touch input, and a folder of hundreds of images (every
+  edit re-renders every block, which is fine at 14).
 
 ## How the core works
 
@@ -248,6 +343,10 @@ The owning tab's event stream closing cancels the dictation.
 - Suggestion authoring (`{++ ++}` etc.) is out of scope; they render and can be commented on.
 - An edit on a very large file costs three parses of the new text (0.7 s at 250 KB). Parsing only the
   region around the edit would weaken the check; a worker-thread parallel parse would save a third.
+- Folder mode: a freehand mark resizes by its bounding box (it stretches) and has no point editing; marks
+  cannot be rotated; a comment's marks stay on one image. Keys that pick a tool do nothing while the comment
+  box has focus (use the bar). Esc in an empty comment box discards the marks drawn for it, like the markdown
+  page's empty composer.
 - Dictation records on the machine running the server (always the local one, since it binds 127.0.0.1) and needs `parec`, so it works on Linux with PulseAudio or PipeWire, not on macOS or Windows as is.
   One dictation runs per server; a second document's server can dictate at the same time and both would share the microphone.
 

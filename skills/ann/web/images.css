@@ -1,0 +1,103 @@
+/* Image-folder mode, on top of app.css (bar, buttons, cards, composer, toast). */
+:root {
+  --mark: #0969da;
+  --mark-fill: rgba(9, 105, 218, 0.08);
+  --mark-hot: #cf222e;
+  --mark-hot-fill: rgba(207, 34, 46, 0.1);
+  --pending: #bf8700;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --mark: #4493f8;
+    --mark-fill: rgba(68, 147, 248, 0.1);
+    --mark-hot: #ff7b72;
+    --mark-hot-fill: rgba(255, 123, 114, 0.12);
+    --pending: #d29922;
+  }
+}
+
+.tools { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.tool { padding: 0.3rem 0.6rem; border: 0; border-right: 1px solid var(--line); background: var(--soft); cursor: pointer; line-height: 1.3; }
+.tool:last-child { border-right: 0; }
+.tool[aria-checked="true"] { background: var(--accent); color: var(--accent-fg); }
+.mode-hint, .problems {
+  position: sticky;
+  top: 3rem;
+  z-index: 19;
+  padding: 0.35rem 1rem;
+  font-size: 0.8125rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--soft);
+}
+.problems { color: var(--danger); font-weight: 600; }
+
+.pages { padding: 1rem 1.5rem 8rem; }
+.folder-block { margin: 0 0 1.5rem; max-width: 60rem; }
+.folder-head { display: flex; gap: 1rem; align-items: baseline; color: var(--muted); font-size: 0.75rem; margin-bottom: 0.4rem; }
+.folder-head .kind { font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.6875rem; }
+.folder-head .store { overflow-wrap: anywhere; }
+.folder-cards .card, .folder-cards .composer { margin-bottom: 0.6rem; }
+.folder-cards:empty::before { content: "No comments on the whole folder."; color: var(--muted); font-size: 0.8125rem; }
+
+.label-divider { display: flex; align-items: center; gap: 0.75rem; margin: 2rem 0 0.75rem; color: var(--muted); font-size: 0.75rem; font-weight: 600; }
+.label-divider::before, .label-divider::after { content: ""; flex: 1; border-top: 2px dashed var(--line); }
+.img-block { margin: 0 0 2.5rem; }
+.img-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.3rem 0.9rem; margin-bottom: 0.5rem; font-size: 0.8125rem; }
+.img-head .img-name { font-weight: 600; overflow-wrap: anywhere; }
+.img-head .img-time { font-variant-numeric: tabular-nums; }
+.img-head .img-label { padding: 0.05rem 0.45rem; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.75rem; }
+.img-head .img-size { color: var(--muted); }
+
+.img-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(18rem, 22vw, 26rem);
+  gap: 2.5rem;
+  align-items: start;
+}
+.stage { position: relative; width: 100%; line-height: 0; justify-self: start; border: 1px solid var(--line); }
+.stage img { display: block; width: 100%; height: auto; user-select: none; -webkit-user-drag: none; }
+.stage svg.overlay { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; touch-action: none; }
+body[data-tool="select"] .stage svg.overlay { cursor: default; }
+body:not([data-tool="select"]) .stage svg.overlay, body.adding .stage svg.overlay { cursor: crosshair; }
+svg.leaders { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; z-index: 2; }
+.img-row .margin { z-index: 3; }
+
+/* Marks: strokes keep their screen width at any scale. */
+.overlay .mk { fill: var(--mark-fill); stroke: var(--mark); stroke-width: 2; vector-effect: non-scaling-stroke; cursor: move; }
+.overlay .mk.line { fill: none; }
+.overlay .hit { fill: none; stroke: transparent; stroke-width: 14; vector-effect: non-scaling-stroke; cursor: move; }
+.overlay .pin { fill: var(--mark); stroke: #ffffff; stroke-width: 2; vector-effect: non-scaling-stroke; cursor: move; }
+.overlay g.hot .mk, .overlay g.sel .mk { stroke: var(--mark-hot); fill: var(--mark-hot-fill); }
+.overlay g.hot .mk.line, .overlay g.sel .mk.line { fill: none; }
+.overlay g.hot .pin, .overlay g.sel .pin { fill: var(--mark-hot); }
+.overlay .mk.chosen { stroke-width: 3; }
+.overlay g.pending .mk { stroke: var(--pending); stroke-dasharray: 6 4; fill: rgba(191, 135, 0, 0.08); }
+.overlay g.pending .mk.line { fill: none; }
+.overlay g.pending .pin { fill: var(--pending); }
+.overlay .handle { fill: #ffffff; stroke: var(--mark-hot); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.overlay .handle[data-h="0"], .overlay .handle[data-h="2"] { cursor: nwse-resize; }
+.overlay .handle[data-h="1"], .overlay .handle[data-h="3"] { cursor: nesw-resize; }
+.overlay .drawing { fill: var(--mark-fill); stroke: var(--pending); stroke-width: 2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+.overlay .drawing.line { fill: none; }
+body:not([data-tool="select"]) .overlay .mk, body:not([data-tool="select"]) .overlay .hit, body:not([data-tool="select"]) .overlay .pin,
+body.adding .overlay .mk, body.adding .overlay .hit, body.adding .overlay .pin { cursor: crosshair; }
+
+.leaders path { fill: none; stroke: var(--mark); stroke-width: 1.25; opacity: 0.55; }
+.leaders circle { fill: var(--mark); opacity: 0.7; }
+.leaders g.hot path, .leaders g.sel path { stroke: var(--mark-hot); opacity: 1; stroke-width: 1.75; }
+.leaders g.hot circle, .leaders g.sel circle { fill: var(--mark-hot); opacity: 1; }
+.leaders g.pending path { stroke: var(--pending); stroke-dasharray: 4 3; opacity: 0.9; }
+.leaders g.pending circle { fill: var(--pending); }
+
+.marklist { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0 0 0.4rem; }
+.markchip { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0 0.15rem 0 0.4rem; border: 1px solid var(--line); border-radius: 999px; font-size: 0.6875rem; color: var(--muted); cursor: pointer; background: var(--soft); }
+.markchip:hover, .markchip.chosen { border-color: var(--mark-hot); color: var(--fg); }
+.markchip button { border: 0; background: none; color: var(--danger); cursor: pointer; padding: 0 0.2rem; line-height: 1.2; font-size: 0.8125rem; }
+.card.sel { border-color: var(--mark-hot); box-shadow: 0 0 0 1px var(--mark-hot); }
+.card .where { color: var(--muted); }
+
+@media (max-width: 1000px) {
+  .img-row { grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+  svg.leaders { display: none; }
+}

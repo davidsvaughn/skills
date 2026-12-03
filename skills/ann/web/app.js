@@ -21,11 +21,20 @@ const state = {
   drafts: new Map(),
   client: null, // this tab's id on the server's event stream
   dictation: {available: false, reason: 'Not connected.'},
-  dict: null, // {phase, before, after, rendered} while dictating into the composer
 }
-const micEl = $('#mic')
-const hintEl = $('#composer-hint')
-const HINT = hintEl.textContent
+const dict = annDictation({
+  textEl,
+  micEl: $('#mic'),
+  hintEl: $('#composer-hint'),
+  post,
+  layout: () => layout(),
+  showError: (m) => showError(m),
+  hideError: () => ($('#composer-error').hidden = true),
+  connected: () => state.connected,
+  client: () => state.client,
+  info: () => state.dictation,
+  composerOpen: () => !!state.composer,
+})
 
 // ---------------------------------------------------------------------------------------------------------
 // Server
@@ -54,7 +63,7 @@ function connect() {
     setConnected(true)
     if (!state.doc || state.doc.version !== version) applyDoc(await getDoc())
   })
-  es.addEventListener('dictation', (e) => onDictation(JSON.parse(e.data)))
+  es.addEventListener('dictation', (e) => dict.onEvent(JSON.parse(e.data)))
   es.addEventListener('doc', async (e) => {
     const {version} = JSON.parse(e.data)
     if (state.doc && state.doc.version === version) return
@@ -69,8 +78,8 @@ function setConnected(on) {
   setStatus(on ? 'connected' : 'lost', on ? 'connected' : 'server stopped')
   for (const b of [$('#general'), $('#undo'), fabEl]) b.disabled = !on
   // The server stops a dictation whose tab disconnects; the text so far stays in the box.
-  if (!on && state.dict) endDictation('The server connection dropped, so dictation stopped. The text so far is kept.')
-  renderMic()
+  if (!on && dict.active) dict.end('The server connection dropped, so dictation stopped. The text so far is kept.')
+  dict.render()
 }
 
 let statusTimer = null
@@ -410,7 +419,7 @@ function draftKey(mode, target) {
 
 function openComposer(mode, target = {}) {
   if (!state.connected) return toast('The server is not connected.')
-  if (state.dict) return toast('Stop dictation first (Alt+S).')
+  if (dict.active) return toast('Stop dictation first (Alt+S).')
   if (state.composer) state.drafts.set(state.composer.key, textEl.value)
   const key = draftKey(mode, target)
   const cm = {mode, key, stale: false}
@@ -443,7 +452,7 @@ function threadRef(t) {
 
 function closeComposer(keepDraft = false) {
   if (!state.composer) return
-  if (state.dict) cancelDictation()
+  if (dict.active) dict.cancel()
   if (keepDraft) state.drafts.set(state.composer.key, textEl.value)
   else state.drafts.delete(state.composer.key)
   const wasEdit = state.composer.mode === 'edit'
@@ -509,7 +518,7 @@ function showError(msg) {
 async function saveComposer() {
   const cm = state.composer
   if (!cm || state.busy) return
-  if (state.dict) return showError('Stop dictation first (Alt+S or the microphone button); the last words are still arriving.')
+  if (dict.active) return showError('Stop dictation first (Alt+S or the microphone button); the last words are still arriving.')
   const text = textEl.value.trim()
   if (!text) return showError('Type a comment first.')
   if (cm.stale) return showError(cm.mode === 'new' ? 'Select the text again first.' : 'That annotation is gone; cancel or pick another one.')
@@ -557,26 +566,16 @@ composerEl.addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act
   if (act === 'save') saveComposer()
   if (act === 'cancel') closeComposer()
-  if (act === 'mic') toggleDictation()
+  if (act === 'mic') dict.toggle()
 })
 textEl.addEventListener('keydown', (e) => {
-  const plainSpace = e.key === ' ' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !e.isComposing
-  if (plainSpace && (space || state.dict?.ptt)) {
-    e.preventDefault() // key repeat while held, or a press while the last words of a hold are still arriving
-    return
-  }
-  if (plainSpace && !state.dict && state.connected && state.dictation.available) {
-    e.preventDefault()
-    space = {held: false, timer: setTimeout(() => ((space.held = true), toggleDictation(true)), HOLD_MS)}
-    return
-  }
-  if (space && !space.held) spaceUp() // the next key went down before Space came up: it was a tap
+  if (dict.keydown(e)) return
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     saveComposer()
-  } else if (e.key === 'Escape' && state.dict) {
+  } else if (e.key === 'Escape' && dict.active) {
     e.preventDefault()
-    cancelDictation()
+    dict.cancel()
   } else if (e.key === 'Escape') {
     if (textEl.value.trim() === '') closeComposer()
     else showError('Clear the text or press Cancel to discard it.')
@@ -584,132 +583,9 @@ textEl.addEventListener('keydown', (e) => {
 })
 textEl.addEventListener('input', () => {
   $('#composer-error').hidden = true
-  const d = state.dict
-  if (d && !d.detached && textEl.value !== d.rendered) {
-    // Typing wins: stop listening rather than overwrite the edit with the next transcript.
-    d.detached = true
-    stopDictation()
-  }
+  dict.input()
   layout()
 })
-
-// ---------------------------------------------------------------------------------------------------------
-// Dictation: the server records the microphone and streams it to AssemblyAI. The transcript so far arrives as
-// `dictation` events and replaces what this dictation inserted at the caret.
-
-const MIC_HINT = {
-  connecting: (stop) => `Listening (connecting) · ${stop}`,
-  recording: (stop) => `Listening · ${stop}`,
-  finishing: () => 'Finishing the last words…',
-}
-
-// Hold Space in the comment box to dictate, release to stop; a tap types a space. The space is typed when the key
-// comes up, or as soon as another key goes down first, so fast typing keeps its order. Holding Space no longer
-// repeats spaces.
-const HOLD_MS = 300
-let space = null // {timer, held} while Space is down in the comment box
-
-function typeSpace() {
-  // insertText keeps the textarea's own undo history; setRangeText is the fallback.
-  if (!document.execCommand('insertText', false, ' ')) {
-    textEl.setRangeText(' ', textEl.selectionStart, textEl.selectionEnd, 'end')
-    textEl.dispatchEvent(new Event('input'))
-  }
-}
-
-function spaceUp(type = true) {
-  const s = space
-  space = null
-  if (!s) return
-  clearTimeout(s.timer)
-  if (!s.held) {
-    if (type) typeSpace()
-  } else if (state.dict?.ptt) stopDictation()
-}
-document.addEventListener('keyup', (e) => e.key === ' ' && spaceUp())
-window.addEventListener('blur', () => spaceUp(false))
-
-function renderMic() {
-  const d = state.dict
-  micEl.disabled = !state.connected || (!d && !state.dictation.available)
-  micEl.dataset.state = d ? d.phase : 'idle'
-  micEl.setAttribute('aria-pressed', d ? 'true' : 'false')
-  micEl.title = d ? 'Stop dictation' : state.dictation.available ? 'Dictate: hold Space in the box, or Alt+S / click to toggle' : state.dictation.reason || 'Dictation is unavailable.'
-  const stop = d?.ptt ? 'release Space to stop' : 'Alt+S stops · Esc cancels'
-  hintEl.textContent = d ? MIC_HINT[d.phase]?.(stop) || HINT : state.dictation.available && state.connected ? `${HINT} · hold Space to dictate` : HINT
-  hintEl.classList.toggle('live', !!d)
-}
-
-async function toggleDictation(ptt = false) {
-  if (state.dict) return stopDictation()
-  if (!state.connected || !state.composer) return
-  if (!state.dictation.available) return showError(state.dictation.reason || 'Dictation is unavailable.')
-  const v = textEl.value
-  const [a, b] = [textEl.selectionStart, textEl.selectionEnd]
-  state.dict = {phase: 'connecting', ptt, original: v, before: v.slice(0, a), after: v.slice(b), rendered: v, inserted: false, detached: false}
-  $('#composer-error').hidden = true
-  renderMic()
-  textEl.focus()
-  try {
-    const r = await post('api/dictate', {client: state.client, action: 'start'})
-    if (!r.ok) endDictation(r.error || `Error ${r.status}`)
-  } catch (e) {
-    endDictation(`Could not reach the server: ${e.message}`)
-  }
-}
-
-function stopDictation() {
-  const d = state.dict
-  if (!d || d.phase === 'finishing') return
-  d.phase = 'finishing'
-  renderMic()
-  post('api/dictate', {client: state.client, action: 'stop'}).catch(() => endDictation('Could not reach the server; the text so far is kept.'))
-}
-
-// Esc: stop without waiting for the last words and put back the text from before, unless it was edited since.
-function cancelDictation() {
-  const d = state.dict
-  if (!d) return
-  if (textEl.value === d.rendered) textEl.value = d.original
-  state.dict = null
-  renderMic()
-  post('api/dictate', {client: state.client, action: 'cancel'}).catch(() => {})
-  layout()
-}
-
-function endDictation(msg) {
-  state.dict = null
-  renderMic()
-  if (msg) showError(msg)
-  else $('#composer-error').hidden = true // e.g. an Enter refused while the last words were arriving
-}
-
-function onDictation(e) {
-  const d = state.dict
-  if (!d) return // cancelled here, or a late event
-  if (e.text && !d.detached) {
-    const sep1 = d.before && !/\s$/.test(d.before) ? ' ' : ''
-    const sep2 = d.after && !/^\s/.test(d.after) ? ' ' : ''
-    const v = d.before + sep1 + e.text + sep2 + d.after
-    if (v !== textEl.value) {
-      textEl.value = v
-      const caret = (d.before + sep1 + e.text).length
-      textEl.setSelectionRange(caret, caret)
-      layout()
-      // Typing scrolls to the caret by itself; text set from code does not, so keep the box's end in view.
-      const below = textEl.getBoundingClientRect().bottom + 16 - window.innerHeight
-      if (below > 0) window.scrollBy(0, below)
-    }
-    d.rendered = v
-    d.inserted = true
-  }
-  if (e.phase === 'done') endDictation(d.detached ? 'Dictation stopped when you edited the text; your edits are kept.' : null)
-  else if (e.phase === 'error') endDictation(`${e.error} The text so far is kept.`)
-  else {
-    if (d.phase !== 'finishing') d.phase = e.phase // a stop asked for here outranks progress already in flight
-    renderMic()
-  }
-}
 
 // ---------------------------------------------------------------------------------------------------------
 // Direct actions: delete, resolve, undo
@@ -746,7 +622,7 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'KeyS' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
     if (state.composer && !composerEl.hidden) {
       e.preventDefault()
-      toggleDictation()
+      dict.toggle()
     }
   } else if (e.key.toLowerCase() === 'm' && e.ctrlKey && e.shiftKey) {
     if (state.pending) {

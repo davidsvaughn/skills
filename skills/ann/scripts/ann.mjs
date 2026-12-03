@@ -2,6 +2,7 @@
 // The CLI the /ann skill calls.
 //
 //   ann.mjs open <file> [--no-open] [--idle-minutes N]   start (or reuse) a server for the file, open the browser
+//   ann.mjs open <folder> ...                            the same for a folder of images (annotations.md in it)
 //   ann.mjs stop <file>                                  stop the server for the file
 //   ann.mjs list                                         running servers
 //   ann.mjs serve <file> [--idle-minutes N] [--log F]    foreground server (what `open` spawns, detached)
@@ -20,6 +21,7 @@ if (!fs.existsSync(path.join(SKILL, 'node_modules', 'mdast-util-from-markdown'))
 }
 
 const {serve, stateDir, registryKey, registryPath, readRegistry} = await import('../lib/server.mjs')
+const {isImageName} = await import('../lib/images.mjs')
 
 const args = process.argv.slice(2)
 const cmd = args.shift()
@@ -39,15 +41,21 @@ function die(msg, code = 1) {
   process.exit(code)
 }
 
+// A markdown file, or a folder that holds images.
 function realFile(arg) {
-  if (!arg) die('usage: ann.mjs open|stop|serve <file.md>')
+  if (!arg) die('usage: ann.mjs open|stop|serve <file.md | folder of images>')
   let real
   try {
     real = fs.realpathSync(path.resolve(arg))
   } catch {
-    die(`no such file: ${arg}`)
+    die(`no such file or folder: ${arg}`)
   }
-  if (!fs.statSync(real).isFile()) die(`not a file: ${arg}`)
+  const st = fs.statSync(real)
+  if (st.isDirectory()) {
+    if (!fs.readdirSync(real).some(isImageName)) die(`no images (png, jpg, gif, webp) in ${arg}`)
+    return real
+  }
+  if (!st.isFile()) die(`not a file: ${arg}`)
   return real
 }
 
@@ -164,5 +172,5 @@ async function cmdServe() {
 }
 
 const commands = {open: cmdOpen, stop: cmdStop, list: cmdList, serve: cmdServe}
-if (!commands[cmd]) die('usage: ann.mjs open <file> [--no-open] [--idle-minutes N] | stop <file> | list | serve <file>')
+if (!commands[cmd]) die('usage: ann.mjs open <file|folder> [--no-open] [--idle-minutes N] | stop <file|folder> | list | serve <file|folder>')
 await commands[cmd]()

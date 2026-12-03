@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ann</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="images.css">
+</head>
+<body class="images-mode">
+<header class="bar">
+  <div class="bar-left">
+    <span class="app">ann</span>
+    <span id="title" class="title"></span>
+  </div>
+  <div class="bar-right">
+    <div class="tools" role="radiogroup" aria-label="Drawing tool">
+      <button class="tool" type="button" role="radio" data-tool="select" title="Select: click a mark to move, resize or delete it (V)">Select</button>
+      <button class="tool" type="button" role="radio" data-tool="pin" title="Pin: click a point (P)">Pin</button>
+      <button class="tool" type="button" role="radio" data-tool="rect" title="Rectangle: drag (R)">Rect</button>
+      <button class="tool" type="button" role="radio" data-tool="ellipse" title="Ellipse: drag; Shift for a circle (E)">Ellipse</button>
+      <button class="tool" type="button" role="radio" data-tool="path" title="Freehand: drag (F)">Free</button>
+    </div>
+    <span id="count" class="count"></span>
+    <span id="status" class="status" data-state="connecting">connecting</span>
+    <button id="general" class="btn" type="button" title="Comment on the whole folder">Comment on folder</button>
+    <button id="undo" class="btn" type="button" title="Undo the last change (Ctrl+Z)">Undo</button>
+  </div>
+</header>
+<div id="hint" class="mode-hint" hidden></div>
+<div id="problems" class="problems" hidden></div>
+<main class="pages">
+  <section id="folder" class="folder-block">
+    <div class="folder-head"><span class="kind">Whole folder</span><span id="folder-store" class="store"></span></div>
+    <div id="folder-cards" class="folder-cards"></div>
+  </section>
+  <div id="images"></div>
+</main>
+<div id="composer" class="card composer" hidden>
+  <div class="card-head"><span id="composer-title" class="kind"></span><button class="link-btn" type="button" data-act="cancel">Cancel</button></div>
+  <blockquote id="composer-quote" class="quote"></blockquote>
+  <div id="composer-note" class="note" hidden></div>
+  <textarea id="composer-text" rows="3" placeholder="Write a comment"></textarea>
+  <div id="composer-error" class="error" hidden></div>
+  <div class="composer-foot">
+    <span id="composer-hint" class="hint">Enter saves · Shift+Enter newline · Esc cancels</span>
+    <span class="foot-buttons">
+      <button id="mic" class="btn mic" type="button" data-act="mic" title="Dictate (Alt+S)" aria-pressed="false" disabled><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4.25 6a.75.75 0 0 0-1.5 0 5.75 5.75 0 0 0 5 5.7V14.5H5.5a.75.75 0 0 0 0 1.5h5a.75.75 0 0 0 0-1.5H8.75v-1.8a5.75 5.75 0 0 0 5-5.7.75.75 0 0 0-1.5 0 4.25 4.25 0 0 1-8.5 0Z"/></svg><span class="sr-only">Dictate</span></button>
+      <button class="btn primary" type="button" data-act="save">Save</button>
+    </span>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script src="dictation.js"></script>
+<script src="images.js"></script>
+</body>
+</html>
